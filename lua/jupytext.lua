@@ -71,7 +71,7 @@ M.setup = function(opts)
       end
       vim.cmd.doautocmd({ args = { 'BufReadPre', ipynb_file }, mods = { emsg_silent = true } })
       local bufnr = args.buf
-      local metadata = M.open_notebook(ipynb_file, bufnr)
+      local metadata, raw = M.open_notebook(ipynb_file, bufnr)
       local stat = vim.uv.fs_stat(ipynb_file)
       if stat then
         vim.b.mtime = stat.mtime
@@ -82,6 +82,12 @@ M.setup = function(opts)
       -- Local autocommands to handle two-way sync
       local buf_augroup = 'JupytextPlugin' .. bufnr
       vim.api.nvim_create_augroup(buf_augroup, { clear = true })
+
+      -- Leave writes to Neovim while the user repairs the original JSON.
+      if raw then
+        vim.cmd.doautocmd({ args = { 'BufReadPost', ipynb_file }, mods = { emsg_silent = true } })
+        return
+      end
 
       vim.api.nvim_create_autocmd('BufWriteCmd', {
         buffer = bufnr,
@@ -182,7 +188,16 @@ M.setup = function(opts)
         local bufnr = args.buf
         local url = args.file
         local json_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-        local metadata = M.get_metadata(json_lines)
+        local metadata, invalid = M.get_metadata(json_lines)
+        if invalid then
+          vim.api.nvim_create_augroup('JupytextPlugin' .. bufnr, { clear = true })
+          vim.bo[bufnr].filetype = 'json'
+          vim.notify(
+            'Invalid notebook JSON: ' .. url .. '; showing raw contents',
+            vim.log.levels.WARN
+          )
+          return
+        end
         local tempdir = vim.fn.tempname()
         vim.fn.mkdir(tempdir)
         local basename = url:match('([^/]+)%.%w+$')
@@ -305,21 +320,24 @@ function M.open_notebook(ipynb_file, bufnr)
   bufnr = bufnr or 0 -- current buffer, by default
   print('Loading via jupytext…')
   local autosync = M.get_option('autosync')
-  if source_file and autosync then
+  local json_lines = M.read_file(source_file or M.get_option('new_template'), true)
+  local metadata, invalid = M.get_metadata(json_lines)
+  if source_file and autosync and not invalid then
     M.sync(source_file)
+    -- A newer paired file may have changed the notebook during sync.
+    json_lines = M.read_file(ipynb_file, true)
+    metadata, invalid = M.get_metadata(json_lines)
   end
-  local json_lines = {}
-  if source_file == nil then
-    json_lines = M.read_file(M.get_option('new_template'), true)
-  else
-    local success, _json_lines = pcall(function()
-      return M.read_file(ipynb_file, true)
-    end)
-    if success then
-      json_lines = _json_lines
-    end
+  if invalid then
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, json_lines)
+    vim.bo[bufnr].filetype = 'json'
+    vim.bo[bufnr].modified = false
+    vim.notify(
+      'Invalid notebook JSON: ' .. ipynb_file .. '; showing raw contents',
+      vim.log.levels.WARN
+    )
+    return nil, true
   end
-  local metadata = M.get_metadata(json_lines)
   local format = M.get_option('format')
   local jupytext = M.get_option('jupytext')
   if type(format) == 'function' then
@@ -488,12 +506,12 @@ function M._file_exists(path)
 end
 
 -- Read the metadata from the given lines of json data. Return nil if there is
--- no metadata
+-- no metadata, and a second value of true if the input is not a JSON object.
 function M.get_metadata(json_lines)
   local json_str = table.concat(json_lines, '\n')
-  local json_data = {}
-  if #json_str > 0 then
-    json_data = vim.json.decode(json_str)
+  local ok, json_data = pcall(vim.json.decode, json_str)
+  if not ok or type(json_data) ~= 'table' or vim.islist(json_data) then
+    return nil, true
   end
   return json_data.metadata
 end

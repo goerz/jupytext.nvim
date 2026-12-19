@@ -7,6 +7,21 @@ describe('an unpaired .ipynb file', function()
   print(notebooks)
   local ipynb_file = notebooks .. 'unpaired.ipynb'
 
+  it('allows repairing a truncated notebook as plain JSON', function()
+    require('jupytext').setup({ format = 'markdown' })
+    local path = notebooks .. 'truncated.ipynb'
+    local lines = { '{', '  "cells": [],', '  "metadata": {}' }
+    vim.fn.writefile(lines, path)
+    vim.cmd.edit(path)
+    assert.are.same(lines, vim.api.nvim_buf_get_lines(0, 0, -1, false))
+    assert.are.equal('json', vim.bo.filetype)
+    assert.is_false(vim.bo.modified)
+    vim.api.nvim_buf_set_lines(0, -1, -1, false, { '}' })
+    vim.cmd.write()
+    table.insert(lines, '}')
+    assert.are.same(lines, vim.fn.readfile(path))
+  end)
+
   it('does not have jupytext metadata', function()
     local metadata = get_metadata(read_file(ipynb_file, true))
     assert.is_nil(metadata.jupytext)
