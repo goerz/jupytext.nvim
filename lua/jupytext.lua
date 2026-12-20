@@ -407,11 +407,11 @@ function M.write_notebook(ipynb_file, metadata, bufnr)
   local cmd_opts = {}
   local tempdir = nil
   if via_tempfile then
-    tempdir = vim.fn.tempname()
-    vim.fn.mkdir(tempdir)
     local yaml_lines = M.get_yaml_lines(lines)
     local yaml_data = M.parse_yaml(yaml_lines)
     local extension = yaml_data.jupyter.jupytext.text_representation.extension
+    tempdir = vim.fn.tempname()
+    vim.fn.mkdir(tempdir)
     local basename = ipynb_file:match('([^/]+)%.%w+$')
     local tempfile = tempdir .. '/' .. basename .. extension
     M.write_buffer(tempfile, bufnr)
@@ -587,7 +587,7 @@ function M.parse_yaml(lines)
   local indent_stack = {} -- Array of ints (spaces per indent level)
   local current_indent = ''
 
-  for _, line in ipairs(lines) do
+  for line_nr, line in ipairs(lines) do
     local leading_spaces = line:match('^(%s*)')
     local trimmed_line = line:match('^%s*(.-)%s*$')
 
@@ -603,11 +603,20 @@ function M.parse_yaml(lines)
     end
     current_indent = leading_spaces
     if #trimmed_line > 0 then
-      if trimmed_line:sub(-1) == ':' then
+      -- Leave list values to Jupytext, which reads the original buffer.
+      -- YAML also permits a list at the same indentation as its key.
+      if trimmed_line:match('^%-%s') then
+        if #stack > #indent_stack then
+          table.remove(stack)
+        end
+      elseif trimmed_line:sub(-1) == ':' then
         local sub_table_name = trimmed_line:sub(1, -2)
         table.insert(stack, sub_table_name)
       else
         local key, value = trimmed_line:match('^(.+):%s*(.+)$')
+        if not value then
+          error('Invalid YAML header at line ' .. (line_nr + 1), 0)
+        end
         if value:sub(1, 1) == "'" and value:sub(-1) == "'" then
           value = value:sub(2, -2)
         end
