@@ -348,36 +348,57 @@ function M.open_notebook(ipynb_file, bufnr)
   return metadata
 end
 
+-- Run completion on the main loop, including when the executable cannot start.
+local function run(cmd, opts, async, done)
+  local ok, job = pcall(vim.system, cmd, opts, async and vim.schedule_wrap(done) or nil)
+  if not ok then
+    done({ code = -1, stderr = tostring(job) })
+  elseif not async then
+    done(job:wait())
+  end
+end
+
 -- Call `jupytext --sync` or `jupytext --set-formats` for the given ipynb file
-function M.sync(ipynb_file, asynchronous, formats)
-  local jupytext = M.get_option('jupytext')
+function M.sync(ipynb_file, asynchronous, formats, done, jupytext)
+  jupytext = jupytext or M.get_option('jupytext')
   local cmd
   if formats then
     cmd = { jupytext, '--set-formats', formats, ipynb_file }
   else
     cmd = { jupytext, '--sync', ipynb_file }
   end
-  local function on_exit(proc)
+  run(cmd, { text = true }, asynchronous, function(proc)
+    if done then
+      done(proc)
+    end
     if proc.code ~= 0 then
       vim.schedule(function()
         vim.notify(proc.stderr, vim.log.levels.ERROR)
       end)
     end
-  end
-  if asynchronous then
-    vim.system(cmd, { text = true }, on_exit)
-  else
-    local proc = vim.system(cmd, { text = true }):wait()
-    on_exit(proc)
-  end
+  end)
 end
+
+local pending = {}
 
 -- Write buffer to .ipynb file via jupytext conversion
 function M.write_notebook(ipynb_file, metadata, bufnr)
-  bufnr = bufnr or 0 -- current buffer, by default
+  ipynb_file = vim.fn.fnamemodify(ipynb_file, ':p')
+  if not bufnr or bufnr == 0 then
+    bufnr = vim.api.nvim_get_current_buf()
+  end
+  if pending[bufnr] and not vim.wait(30000, function()
+    return not pending[bufnr]
+  end) then
+    vim.notify('Previous notebook write still in progress', vim.log.levels.ERROR)
+    return
+  end
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
   local buf_file = vim.uv.fs_realpath(vim.api.nvim_buf_get_name(bufnr))
   local write_in_place = (vim.uv.fs_realpath(ipynb_file) == buf_file)
-  local buf_mtime = vim.b.mtime
+  local buf_mtime = vim.b[bufnr].mtime
   local stat = vim.uv.fs_stat(ipynb_file)
   if write_in_place then
     if stat and buf_mtime and (stat.mtime.sec ~= buf_mtime.sec) then
@@ -420,7 +441,31 @@ function M.write_notebook(ipynb_file, metadata, bufnr)
     cmd_opts.stdin = lines
   end
   local async_write = M.get_option('async_write')
-  local on_convert = function(proc)
+  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  local function finish(proc)
+    pending[bufnr] = nil
+    if not vim.api.nvim_buf_is_valid(bufnr) then
+      return
+    end
+    if write_in_place then
+      local written = vim.uv.fs_stat(ipynb_file)
+      if written then
+        vim.b[bufnr].mtime = written.mtime
+      end
+    end
+    if
+      proc.code == 0
+      and (write_in_place or has_cpo_plus)
+      and vim.api.nvim_buf_get_changedtick(bufnr) == tick
+    then
+      vim.api.nvim_set_option_value('modified', false, { buf = bufnr })
+    end
+  end
+  pending[bufnr] = true
+  run(cmd, cmd_opts, async_write, function(proc)
+    if tempdir then
+      vim.fn.delete(tempdir, 'rf')
+    end
     if proc.code == 0 then
       local msg = '"' .. ipynb_file .. '"'
       if target_is_new then
@@ -428,35 +473,17 @@ function M.write_notebook(ipynb_file, metadata, bufnr)
       end
       msg = msg .. ' ' .. #lines .. 'L via jupytext [w]'
       print(msg)
-      if write_in_place or has_cpo_plus then
-        M.schedule(async_write, function()
-          vim.api.nvim_set_option_value('modified', false, { buf = bufnr })
-          if write_in_place then
-            vim.b.mtime = vim.uv.fs_stat(ipynb_file).mtime
-          end
-        end)
-      end
       if autosync and write_in_place and formats then
-        M.sync(ipynb_file, async_write, formats)
-        -- without autosync, the written file will be unpaired
+        -- --set-formats rewrites the notebook after conversion.
+        M.sync(ipynb_file, async_write, formats, finish, jupytext)
+      else
+        finish(proc)
       end
     else
-      M.schedule(async_write, function()
-        vim.notify(proc.stderr, vim.log.levels.ERROR)
-      end)
+      pending[bufnr] = nil
+      vim.notify(proc.stderr, vim.log.levels.ERROR)
     end
-    if tempdir then
-      M.schedule(async_write, function()
-        vim.fn.delete(tempdir, 'rf')
-      end)
-    end
-  end
-  if async_write then
-    vim.system(cmd, cmd_opts, on_convert)
-  else
-    local proc = vim.system(cmd, cmd_opts):wait()
-    on_convert(proc)
-  end
+  end)
 end
 
 -- Write buffer or given lines to file "as-is"
