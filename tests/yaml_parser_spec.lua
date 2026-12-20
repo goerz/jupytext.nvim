@@ -1,4 +1,17 @@
 describe('the yaml parser', function()
+  it('finds the extension after an unindented author list', function()
+    local data = require('jupytext').parse_yaml({
+      'author:',
+      '- Joane Smith',
+      '- John Smith',
+      'jupyter:',
+      '  jupytext:',
+      '    text_representation:',
+      '      extension: .md',
+    })
+    assert.are.equal('.md', data.jupyter.jupytext.text_representation.extension)
+  end)
+
   it('can parse typical jupytext yaml header', function()
     local data = [[
     jupyter:
